@@ -1,14 +1,19 @@
 'use client'
 
-import { useState, useTransition, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import Link from 'next/link'
 import { motion, AnimatePresence } from 'framer-motion'
-import { processReview } from '@/app/actions/review'
+import { processReview, saveTimezone } from '@/app/actions/review'
+import { enqueueReview, getAllQueuedReviews, clearQueuedReview } from '@/lib/idb'
 import {
-  enqueueReview,
-  getAllQueuedReviews,
-  clearQueuedReview,
-} from '@/lib/idb'
+  applyRating,
+  newSrsState,
+  previewIntervals,
+  type CalibrateRating,
+  type SrsState,
+} from '@/lib/srs'
+import { BADGE_DEFINITIONS } from '@/lib/badges'
+import type { SessionMode } from '@/lib/srs-server'
 
 // ----------------------------------------------------------------
 // Types
@@ -19,63 +24,46 @@ export type SessionCard = {
   front: string
   back: string
   explanation: string | null
-  tags: string[]
-  difficulty: number
-  isNew: boolean
-  intervalLabels: { again: string; hard: string; good: string }
+  labels: string[]
+  /** null = never studied */
+  srs: SrsState | null
 }
 
-type XpToast = { id: number; xp: number; leveledUp: boolean }
+type QueueItem = SessionCard & { key: string; attempt: number }
 
-type RatingResult = { rating: 1 | 2 | 3; xpEarned: number }
+type Answer = { cardId: string; front: string; rating: CalibrateRating; attempt: number }
+
+type Toast = { id: number; text: string; tone: 'xp' | 'badge' | 'level' }
 
 // ----------------------------------------------------------------
 // Constants
 // ----------------------------------------------------------------
 
-const RATING_CONFIG = [
-  {
-    rating: 1 as const,
-    label: 'Missed it',
-    intervalKey: 'again' as const,
-    classes: 'bg-red/15 border-red/40 hover:bg-red/25 text-red',
-  },
-  {
-    rating: 2 as const,
-    label: 'Almost',
-    intervalKey: 'hard' as const,
-    classes: 'bg-gold/10 border-gold/40 hover:bg-gold/20 text-gold',
-  },
-  {
-    rating: 3 as const,
-    label: 'Got it',
-    intervalKey: 'good' as const,
-    classes: 'bg-green/15 border-green/40 hover:bg-green/25 text-green',
-  },
+const RATINGS = [
+  { rating: 1 as const, label: 'Missed it', key: '1', classes: 'bg-red/15 border-red/40 hover:bg-red/25 text-red' },
+  { rating: 2 as const, label: 'Almost', key: '2', classes: 'bg-gold/10 border-gold/40 hover:bg-gold/20 text-gold' },
+  { rating: 3 as const, label: 'Got it', key: '3', classes: 'bg-green/15 border-green/40 hover:bg-green/25 text-green' },
 ]
 
-const XP_OPTIMISTIC: Record<1 | 2 | 3, number> = { 1: 5, 2: 10, 3: 15 }
+/** Cards scheduled within this window come back later in the same session. */
+const REQUEUE_WINDOW_MS = 20 * 60_000
+/** Cards to show before a re-queued card returns. */
+const REQUEUE_GAP = 4
+const MAX_ATTEMPTS = 4
 
-// ----------------------------------------------------------------
-// Empty state
-// ----------------------------------------------------------------
+const BADGE_LABEL = new Map(BADGE_DEFINITIONS.map((b) => [b.key as string, `${b.icon} ${b.label}`]))
 
-function EmptyState() {
-  return (
-    <div className="flex flex-col items-center justify-center py-24 text-center gap-4">
-      <span className="text-6xl">🎉</span>
-      <h2 className="font-heading text-2xl text-white">All caught up!</h2>
-      <p className="font-body text-muted text-sm max-w-xs">
-        No cards are due right now. Come back later or try a different study mode.
-      </p>
-      <Link
-        href="/dashboard"
-        className="mt-4 bg-orange hover:bg-orange/90 text-white font-heading px-6 py-3 rounded-xl transition"
-      >
-        Back to dashboard
-      </Link>
-    </div>
-  )
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone
+  } catch {
+    return 'America/New_York'
+  }
+}
+
+function newNonce(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
 }
 
 // ----------------------------------------------------------------
@@ -83,307 +71,400 @@ function EmptyState() {
 // ----------------------------------------------------------------
 
 function CompletionScreen({
-  results,
-  totalXp,
-  hadOfflineReviews,
+  answers,
+  xp,
+  syncing,
+  savedOffline,
+  againHref,
 }: {
-  results: RatingResult[]
-  totalXp: number
-  hadOfflineReviews: boolean
+  answers: Answer[]
+  xp: number
+  syncing: number
+  savedOffline: boolean
+  againHref: string
 }) {
-  const counts = { 1: 0, 2: 0, 3: 0 }
-  results.forEach((r) => counts[r.rating]++)
+  const first = answers.filter((a) => a.attempt === 0)
+  const counts = { 1: 0, 2: 0, 3: 0 } as Record<CalibrateRating, number>
+  first.forEach((a) => counts[a.rating]++)
+  const accuracy = first.length ? Math.round((counts[3] / first.length) * 100) : 0
+  const missed = first.filter((a) => a.rating !== 3)
 
   return (
     <motion.div
-      initial={{ opacity: 0, scale: 0.96 }}
+      initial={{ opacity: 0, scale: 0.97 }}
       animate={{ opacity: 1, scale: 1 }}
-      className="flex flex-col items-center justify-center py-12 text-center gap-6 max-w-sm mx-auto"
+      className="flex flex-col gap-6 max-w-md mx-auto py-8"
     >
-      <span className="text-6xl">🔥</span>
-      <div>
-        <h2 className="font-heading text-3xl text-white">Session complete!</h2>
+      <div className="text-center">
+        <h2 className="font-heading text-3xl text-white">Session complete</h2>
         <p className="font-body text-muted text-sm mt-1">
-          {results.length} card{results.length !== 1 ? 's' : ''} reviewed
+          {first.length} card{first.length === 1 ? '' : 's'} · {accuracy}% recalled on first try
         </p>
       </div>
 
-      {hadOfflineReviews && (
-        <div className="bg-gold/10 border border-gold/30 rounded-xl px-4 py-3 w-full text-left">
-          <p className="font-body text-xs text-gold">
-            Some reviews were saved offline and will sync when you reconnect.
+      <div className="grid grid-cols-2 gap-3">
+        <div className="bg-navy border border-[rgba(255,255,255,0.10)] rounded-2xl py-4 text-center">
+          <p className="font-heading text-3xl text-orange">+{xp}</p>
+          <p className="font-body text-muted text-xs mt-1">
+            XP{syncing > 0 ? ` · ${syncing} syncing` : ''}
           </p>
         </div>
-      )}
-
-      {/* XP earned */}
-      <div className="bg-navy border border-[rgba(255,255,255,0.10)] rounded-2xl px-8 py-5 w-full">
-        <p className="font-heading text-4xl text-orange">+{totalXp} XP</p>
-        <p className="font-body text-muted text-xs mt-1">earned this session</p>
+        <div className="bg-navy border border-[rgba(255,255,255,0.10)] rounded-2xl py-4 text-center">
+          <p className="font-heading text-3xl text-teal">{accuracy}%</p>
+          <p className="font-body text-muted text-xs mt-1">first-try recall</p>
+        </div>
       </div>
 
-      {/* Breakdown */}
-      <div className="grid grid-cols-3 gap-3 w-full">
-        {([
-          { label: 'Missed it', key: 1, color: 'text-red' },
-          { label: 'Almost', key: 2, color: 'text-gold' },
-          { label: 'Got it', key: 3, color: 'text-green' },
-        ] as const).map(({ label, key, color }) => (
-          <div key={key} className="bg-navy border border-[rgba(255,255,255,0.10)] rounded-xl py-3">
-            <p className={`font-heading text-2xl ${color}`}>{counts[key]}</p>
-            <p className="font-body text-muted text-xs mt-0.5">{label}</p>
+      <div className="grid grid-cols-3 gap-3">
+        {RATINGS.map(({ rating, label, classes }) => (
+          <div key={rating} className={`border rounded-xl py-3 text-center ${classes}`}>
+            <p className="font-heading text-2xl">{counts[rating]}</p>
+            <p className="font-body text-xs opacity-80">{label}</p>
           </div>
         ))}
       </div>
 
-      <div className="flex gap-3 w-full">
+      {savedOffline && (
+        <p className="font-body text-xs text-gold bg-gold/10 border border-gold/30 rounded-xl px-4 py-3">
+          Some reviews were saved on this device and will sync when you reconnect.
+        </p>
+      )}
+
+      {missed.length > 0 && (
+        <div className="bg-navy border border-[rgba(255,255,255,0.10)] rounded-2xl p-4">
+          <p className="font-heading text-sm text-teal uppercase tracking-wider mb-3">
+            Worth another look
+          </p>
+          <ul className="space-y-2">
+            {missed.slice(0, 8).map((a) => (
+              <li key={a.cardId} className="font-body text-sm text-white/90 leading-snug flex gap-2">
+                <span className={a.rating === 1 ? 'text-red' : 'text-gold'}>●</span>
+                <span>{a.front}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="font-body text-xs text-muted mt-3">
+            These are scheduled to come back sooner. No extra action needed.
+          </p>
+        </div>
+      )}
+
+      <div className="flex gap-3">
         <Link
-          href="/dashboard"
-          className="flex-1 bg-navy border border-[rgba(255,255,255,0.10)] hover:border-white/20
-            text-white font-heading py-3 rounded-xl transition text-center"
+          href="/study"
+          className="flex-1 bg-navy border border-[rgba(255,255,255,0.10)] hover:border-white/20 text-white font-heading py-3 rounded-xl transition text-center"
         >
-          Dashboard
+          Study hub
         </Link>
-        <Link
-          href="/study/flashcards"
+        <a
+          href={againHref}
           className="flex-1 bg-orange hover:bg-orange/90 text-white font-heading py-3 rounded-xl transition text-center"
         >
-          Study more
-        </Link>
+          Keep going
+        </a>
       </div>
     </motion.div>
   )
 }
 
 // ----------------------------------------------------------------
-// Main component
+// Session
 // ----------------------------------------------------------------
 
 export function FlashcardSession({
   cards,
-  studyAhead,
+  mode,
+  scopeLabel,
+  newBlockedByPlan,
+  againHref,
 }: {
   cards: SessionCard[]
-  studyAhead: boolean
-  dueCount: number
+  mode: SessionMode
+  scopeLabel: string | null
+  newBlockedByPlan: boolean
+  againHref: string
 }) {
-  const [index, setIndex] = useState(0)
-  const [phase, setPhase] = useState<'question' | 'answer'>('question')
-  const [toasts, setToasts] = useState<XpToast[]>([])
-  const [results, setResults] = useState<RatingResult[]>([])
-  const [totalXp, setTotalXp] = useState(0)
-  const [done, setDone] = useState(false)
-  const [isPending, startTransition] = useTransition()
-  const [isOffline, setIsOffline] = useState(false)
-  const [hadOfflineReviews, setHadOfflineReviews] = useState(false)
+  const [queue, setQueue] = useState<QueueItem[]>(() =>
+    cards.map((c) => ({ ...c, key: `${c.cardId}:0`, attempt: 0 }))
+  )
+  const [pos, setPos] = useState(0)
+  const [revealed, setRevealed] = useState(false)
+  const [answers, setAnswers] = useState<Answer[]>([])
+  const [xp, setXp] = useState(0)
+  const [pending, setPending] = useState(0)
+  const [offline, setOffline] = useState(false)
+  const [savedOffline, setSavedOffline] = useState(false)
+  const [toasts, setToasts] = useState<Toast[]>([])
+
+  const tz = useMemo(browserTimeZone, [])
+  const syncChain = useRef<Promise<void>>(Promise.resolve())
+  const answeredCount = useRef(0)
+
+  const done = pos >= queue.length
+  const current = done ? null : queue[pos]
+
+  // ── Toasts ───────────────────────────────────────────────────
+  const toast = useCallback((text: string, tone: Toast['tone']) => {
+    const id = Date.now() + Math.random()
+    setToasts((t) => [...t, { id, text, tone }])
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 2200)
+  }, [])
 
   // ── Offline queue drain ──────────────────────────────────────
-  const drainOfflineQueue = useCallback(async () => {
+  const drain = useCallback(async () => {
     try {
       const queued = await getAllQueuedReviews()
-      if (queued.length === 0) return
-      for (const review of queued) {
+      for (const r of queued) {
         if (!navigator.onLine) break
         try {
-          await processReview(review.card_id, review.rating, review.nonce)
-          await clearQueuedReview(review.id!)
+          await processReview(r.card_id, r.rating, {
+            nonce: r.nonce,
+            reviewedAt: r.reviewed_at,
+            timezone: r.timezone ?? tz,
+          })
+          await clearQueuedReview(r.id!)
         } catch {
           break
         }
       }
     } catch {
-      // IDB unavailable (e.g. private browsing) — silently skip
+      // IndexedDB unavailable (private mode) — nothing queued to drain
     }
-  }, [])
+  }, [tz])
 
-  // ── Online/offline listeners ─────────────────────────────────
   useEffect(() => {
-    setIsOffline(!navigator.onLine)
-
-    const handleOnline = () => {
-      setIsOffline(false)
-      void drainOfflineQueue()
+    setOffline(!navigator.onLine)
+    const on = () => {
+      setOffline(false)
+      void drain()
     }
-    const handleOffline = () => setIsOffline(true)
+    const off = () => setOffline(true)
+    window.addEventListener('online', on)
+    window.addEventListener('offline', off)
+    if (navigator.onLine) void drain()
 
-    window.addEventListener('online', handleOnline)
-    window.addEventListener('offline', handleOffline)
-
-    // Drain any reviews queued from a previous offline session
-    if (navigator.onLine) void drainOfflineQueue()
+    try {
+      if (localStorage.getItem('calibrate-tz') !== tz) {
+        void saveTimezone(tz).then(() => localStorage.setItem('calibrate-tz', tz)).catch(() => {})
+      }
+    } catch {
+      // storage blocked — the timezone also travels with every review
+    }
 
     return () => {
-      window.removeEventListener('online', handleOnline)
-      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('online', on)
+      window.removeEventListener('offline', off)
     }
-  }, [drainOfflineQueue])
+  }, [drain, tz])
 
-  // ── Helpers ──────────────────────────────────────────────────
-  function showToast(xp: number, leveledUp: boolean) {
-    const toastId = Date.now()
-    setToasts((prev) => [...prev, { id: toastId, xp, leveledUp }])
-    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== toastId)), 2000)
-  }
+  // ── Background sync: strictly ordered so a re-queued card's second
+  //    review always lands after its first. The UI never waits on it.
+  const sync = useCallback(
+    (cardId: string, rating: CalibrateRating, reviewedAt: string) => {
+      const nonce = newNonce()
+      const sessionCount = ++answeredCount.current
+      setPending((n) => n + 1)
 
-  function advance() {
-    if (index + 1 >= cards.length) {
-      setDone(true)
-    } else {
-      setIndex(index + 1)
-      setPhase('question')
-    }
-  }
-
-  function recordOfflineRate(rating: 1 | 2 | 3, nonce: string, cardId: string) {
-    setHadOfflineReviews(true)
-    void enqueueReview({
-      card_id: cardId,
-      rating,
-      reviewed_at: new Date().toISOString(),
-      nonce,
-    }).catch(() => {
-      // IDB unavailable — review is lost but UI still advances
-    })
-    const xp = XP_OPTIMISTIC[rating]
-    showToast(xp, false)
-    setResults((prev) => [...prev, { rating, xpEarned: xp }])
-    setTotalXp((prev) => prev + xp)
-    advance()
-  }
-
-  if (cards.length === 0) return <EmptyState />
-  if (done) return <CompletionScreen results={results} totalXp={totalXp} hadOfflineReviews={hadOfflineReviews} />
-
-  const card = cards[index]
-  const progress = Math.round((index / cards.length) * 100)
-
-  function handleReveal() {
-    setPhase('answer')
-  }
-
-  function handleRate(rating: 1 | 2 | 3) {
-    if (isPending) return
-
-    const nonce = crypto.randomUUID()
-
-    // Offline path: skip the network call, queue for later sync
-    if (!navigator.onLine) {
-      recordOfflineRate(rating, nonce, card.cardId)
-      return
-    }
-
-    startTransition(async () => {
-      try {
-        const result = await processReview(card.cardId, rating, nonce)
-        showToast(result.xpEarned, result.newLevel > result.oldLevel)
-        setResults((prev) => [...prev, { rating, xpEarned: result.xpEarned }])
-        setTotalXp((prev) => prev + result.xpEarned)
-        advance()
-      } catch {
-        // Network dropped mid-request: queue and advance
-        if (!navigator.onLine) {
-          recordOfflineRate(rating, nonce, card.cardId)
-        } else {
-          // Non-network server error: advance without XP to avoid blocking the session
-          advance()
+      const saveLocally = async () => {
+        setSavedOffline(true)
+        try {
+          await enqueueReview({ card_id: cardId, rating, reviewed_at: reviewedAt, nonce, timezone: tz })
+        } catch {
+          // Storage unavailable: nothing more we can do without blocking the user.
         }
       }
-    })
+
+      syncChain.current = syncChain.current.then(async () => {
+        try {
+          if (!navigator.onLine) {
+            await saveLocally()
+            return
+          }
+          let result
+          try {
+            result = await processReview(cardId, rating, { nonce, reviewedAt, timezone: tz, sessionCount })
+          } catch {
+            // One retry for transient failures (cold start, flaky network)
+            await new Promise((r) => setTimeout(r, 800))
+            result = await processReview(cardId, rating, { nonce, reviewedAt, timezone: tz, sessionCount })
+          }
+          if (result.applied) {
+            setXp((x) => x + result.xpEarned)
+            toast(`+${result.xpEarned} XP`, 'xp')
+            if (result.newLevel > result.oldLevel) toast(`Level ${result.newLevel}`, 'level')
+            for (const b of result.earnedBadges) toast(BADGE_LABEL.get(b) ?? 'New badge', 'badge')
+          }
+        } catch {
+          await saveLocally()
+        } finally {
+          setPending((n) => n - 1)
+        }
+      })
+    },
+    [toast, tz]
+  )
+
+  // ── Rating ───────────────────────────────────────────────────
+  const rate = useCallback(
+    (rating: CalibrateRating) => {
+      if (!current || !revealed) return
+      const now = new Date()
+      const prev = current.srs ?? newSrsState(now)
+      const { next } = applyRating(prev, rating, now)
+
+      sync(current.cardId, rating, now.toISOString())
+      setAnswers((a) => [...a, { cardId: current.cardId, front: current.front, rating, attempt: current.attempt }])
+
+      const comesBackSoon = new Date(next.due).getTime() - now.getTime() <= REQUEUE_WINDOW_MS
+      if (comesBackSoon && current.attempt + 1 < MAX_ATTEMPTS) {
+        setQueue((q) => {
+          const copy = q.slice()
+          const at = Math.min(copy.length, pos + 1 + REQUEUE_GAP)
+          copy.splice(at, 0, {
+            ...current,
+            srs: next,
+            attempt: current.attempt + 1,
+            key: `${current.cardId}:${current.attempt + 1}`,
+          })
+          return copy
+        })
+      }
+
+      setRevealed(false)
+      setPos((p) => p + 1)
+    },
+    [current, revealed, pos, sync]
+  )
+
+  // ── Keyboard: Space/Enter reveals, 1/2/3 rate ────────────────
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      const target = e.target as HTMLElement | null
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+      if (!revealed && (e.key === ' ' || e.key === 'Enter')) {
+        e.preventDefault()
+        setRevealed(true)
+      } else if (revealed && (e.key === '1' || e.key === '2' || e.key === '3')) {
+        e.preventDefault()
+        rate(Number(e.key) as CalibrateRating)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [revealed, rate])
+
+  const intervals = useMemo(
+    () => (current && revealed ? previewIntervals(current.srs ?? newSrsState(new Date()), new Date()) : null),
+    [current, revealed]
+  )
+
+  if (done) {
+    return (
+      <CompletionScreen
+        answers={answers}
+        xp={xp}
+        syncing={pending}
+        savedOffline={savedOffline}
+        againHref={againHref}
+      />
+    )
   }
 
-  return (
-    <div className="flex flex-col gap-6 max-w-2xl mx-auto">
+  const uniqueTotal = cards.length
+  const uniqueDone = new Set(answers.map((a) => a.cardId)).size
+  const progress = Math.round((pos / queue.length) * 100)
+  const isNew = current!.srs === null
+  const isRelearn = current!.attempt > 0
 
-      {/* ── Offline banner ── */}
+  return (
+    <div className="flex flex-col gap-5 max-w-2xl mx-auto">
       <AnimatePresence>
-        {isOffline && (
-          <motion.div
+        {offline && (
+          <motion.p
             initial={{ opacity: 0, y: -8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
-            className="bg-gold/10 border border-gold/30 rounded-xl px-4 py-2.5 flex items-center gap-2"
+            className="font-body text-xs text-gold bg-gold/10 border border-gold/30 rounded-xl px-4 py-2.5"
           >
-            <span className="text-gold text-sm">📶</span>
-            <p className="font-body text-xs text-gold">
-              Offline — reviews are saving locally and will sync when you reconnect.
-            </p>
-          </motion.div>
+            Offline. Reviews save on this device and sync when you reconnect.
+          </motion.p>
         )}
       </AnimatePresence>
 
-      {/* ── Header: progress + metadata ── */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          {studyAhead && (
+      {/* Header */}
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          {mode !== 'standard' && (
             <span className="font-body text-xs text-gold bg-gold/10 border border-gold/30 px-2 py-0.5 rounded-full">
-              Study ahead
+              {mode === 'ahead' ? 'Study ahead' : mode === 'trouble' ? 'Trouble cards' : 'Extra new cards'}
+            </span>
+          )}
+          {scopeLabel && (
+            <span className="font-body text-xs text-teal bg-teal/10 border border-teal/20 px-2 py-0.5 rounded-full">
+              {scopeLabel}
             </span>
           )}
           <span className="font-body text-xs text-muted">
-            {index + 1} / {cards.length}
+            {Math.min(uniqueDone + 1, uniqueTotal)} / {uniqueTotal}
           </span>
         </div>
-        <Link href="/dashboard" className="font-body text-xs text-muted hover:text-white transition">
-          ✕ Exit
+        <Link href="/study" className="font-body text-xs text-muted hover:text-white transition">
+          End session
         </Link>
       </div>
 
-      {/* Progress bar */}
       <div className="h-1.5 bg-dark rounded-full overflow-hidden">
-        <motion.div
-          className="h-full bg-teal rounded-full"
-          animate={{ width: `${progress}%` }}
-          transition={{ duration: 0.3 }}
-        />
+        <motion.div className="h-full bg-teal rounded-full" animate={{ width: `${progress}%` }} transition={{ duration: 0.3 }} />
       </div>
 
-      {/* ── Card ── */}
+      {/* Card */}
       <AnimatePresence mode="wait">
         <motion.div
-          key={index}
-          initial={{ opacity: 0, y: 16 }}
+          key={current!.key}
+          initial={{ opacity: 0, y: 14 }}
           animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -16 }}
-          transition={{ duration: 0.2 }}
+          exit={{ opacity: 0, y: -14 }}
+          transition={{ duration: 0.18 }}
           className="bg-navy rounded-2xl border border-[rgba(255,255,255,0.10)] overflow-hidden"
         >
-          {/* Tags + new badge */}
-          <div className="flex gap-2 px-6 pt-5 pb-0 flex-wrap">
-            {card.tags.map((tag) => (
-              <span key={tag} className="font-body text-[11px] text-teal bg-teal/10 border border-teal/20 px-2 py-0.5 rounded-full uppercase tracking-wide">
-                {tag}
+          <div className="flex gap-2 px-6 pt-5 flex-wrap">
+            {current!.labels.map((l) => (
+              <span key={l} className="font-body text-[11px] text-teal bg-teal/10 border border-teal/20 px-2 py-0.5 rounded-full uppercase tracking-wide">
+                {l}
               </span>
             ))}
-            {card.isNew && (
+            {isNew && (
               <span className="font-body text-[11px] text-orange bg-orange/10 border border-orange/20 px-2 py-0.5 rounded-full">
                 New
               </span>
             )}
+            {isRelearn && (
+              <span className="font-body text-[11px] text-gold bg-gold/10 border border-gold/30 px-2 py-0.5 rounded-full">
+                Second look
+              </span>
+            )}
           </div>
 
-          {/* Question */}
-          <div className="px-6 pt-6 pb-8">
-            <p className="font-body text-sm text-muted uppercase tracking-widest mb-3">Question</p>
-            <p className="font-heading text-xl text-white leading-snug">{card.front}</p>
-          </div>
+          <button
+            type="button"
+            onClick={() => setRevealed(true)}
+            disabled={revealed}
+            className="block w-full text-left px-6 pt-5 pb-7 disabled:cursor-default"
+          >
+            <p className="font-body text-xs text-muted uppercase tracking-widest mb-3">Question</p>
+            <p className="font-heading text-xl text-white leading-snug">{current!.front}</p>
+          </button>
 
-          {/* Answer section */}
           <AnimatePresence>
-            {phase === 'answer' && (
-              <motion.div
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                transition={{ duration: 0.25 }}
-              >
+            {revealed && (
+              <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} transition={{ duration: 0.2 }}>
                 <div className="border-t border-[rgba(255,255,255,0.10)] mx-6" />
                 <div className="px-6 py-6">
-                  <p className="font-body text-sm text-muted uppercase tracking-widest mb-3">Answer</p>
-                  <p className="font-heading text-xl text-teal leading-snug">{card.back}</p>
-
-                  {card.explanation && (
-                    <p className="font-body text-sm text-muted mt-4 leading-relaxed">
-                      {card.explanation}
-                    </p>
+                  <p className="font-body text-xs text-muted uppercase tracking-widest mb-3">Answer</p>
+                  <p className="font-heading text-xl text-teal leading-snug">{current!.back}</p>
+                  {current!.explanation && (
+                    <p className="font-body text-sm text-muted mt-4 leading-relaxed">{current!.explanation}</p>
                   )}
                 </div>
               </motion.div>
@@ -392,49 +473,55 @@ export function FlashcardSession({
         </motion.div>
       </AnimatePresence>
 
-      {/* ── Action area ── */}
-      {phase === 'question' ? (
+      {/* Actions */}
+      {!revealed ? (
         <button
-          onClick={handleReveal}
-          className="w-full bg-orange hover:bg-orange/90 text-white font-heading text-lg
-            rounded-xl py-4 transition"
+          onClick={() => setRevealed(true)}
+          className="w-full bg-orange hover:bg-orange/90 text-white font-heading text-lg rounded-xl py-4 transition"
         >
           Reveal answer
+          <span className="hidden sm:inline font-body text-xs opacity-70 ml-2">space</span>
         </button>
       ) : (
         <div className="grid grid-cols-3 gap-3">
-          {RATING_CONFIG.map(({ rating, label, intervalKey, classes }) => (
+          {RATINGS.map(({ rating, label, key, classes }) => (
             <button
               key={rating}
-              onClick={() => handleRate(rating)}
-              disabled={isPending}
-              className={`flex flex-col items-center gap-1.5 border rounded-xl py-4 px-2
-                transition disabled:opacity-50 disabled:cursor-not-allowed ${classes}`}
+              onClick={() => rate(rating)}
+              className={`flex flex-col items-center gap-1 border rounded-xl py-4 px-2 transition ${classes}`}
             >
               <span className="font-heading text-base">{label}</span>
-              <span className="font-body text-xs opacity-70">
-                {card.intervalLabels[intervalKey]}
-              </span>
+              <span className="font-body text-xs opacity-75">{intervals?.[rating]}</span>
+              <span className="hidden sm:inline font-body text-[10px] opacity-50">{key}</span>
             </button>
           ))}
         </div>
       )}
 
-      {/* ── XP Toasts ── */}
+      {newBlockedByPlan && pos === 0 && (
+        <p className="font-body text-xs text-muted text-center">
+          You&apos;re reviewing your 20 free-plan cards.{' '}
+          <Link href="/pricing" className="text-orange hover:underline">
+            Upgrade
+          </Link>{' '}
+          to add the full library.
+        </p>
+      )}
+
+      {/* Toasts */}
       <div className="fixed bottom-24 right-4 flex flex-col gap-2 pointer-events-none z-50">
         <AnimatePresence>
-          {toasts.map((toast) => (
+          {toasts.map((t) => (
             <motion.div
-              key={toast.id}
-              initial={{ opacity: 0, x: 40, scale: 0.9 }}
-              animate={{ opacity: 1, x: 0, scale: 1 }}
-              exit={{ opacity: 0, x: 40, scale: 0.9 }}
-              className="bg-navy border border-orange/30 rounded-xl px-4 py-2.5 shadow-lg"
+              key={t.id}
+              initial={{ opacity: 0, x: 40 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: 40 }}
+              className={`bg-navy border rounded-xl px-4 py-2.5 shadow-lg font-heading text-sm ${
+                t.tone === 'badge' ? 'border-gold/40 text-gold' : t.tone === 'level' ? 'border-teal/40 text-teal' : 'border-orange/30 text-orange'
+              }`}
             >
-              <p className="font-heading text-orange text-sm">+{toast.xp} XP</p>
-              {toast.leveledUp && (
-                <p className="font-body text-xs text-gold mt-0.5">Level up! 🎉</p>
-              )}
+              {t.text}
             </motion.div>
           ))}
         </AnimatePresence>

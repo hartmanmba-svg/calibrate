@@ -128,17 +128,21 @@ Always show next review interval below each button.
 
 ---
 
-## SRS session flow
+## SRS engine (v2) — rules
 
-1. Fetch due cards: `WHERE user_id = ? AND due <= now()` from `card_reviews`, joined to `cards`
-2. If no cards due, offer "Study ahead" mode (next 20 cards not yet due)
-3. Show question side → user thinks → tap "Reveal answer"
-4. Answer revealed → user taps Missed it / Almost / Got it
-5. Call `processReview(userId, cardId, rating)` — updates `card_reviews`, inserts to `review_log`
-6. Show XP toast (+5 for Missed, +10 for Almost, +15 for Got it + streak multiplier)
-7. Next card
+All scheduling goes through `lib/srs.ts` (isomorphic). Never instantiate `FSRS` elsewhere.
 
----
+- **Persist `learning_steps`** on `card_reviews`. Dropping it traps cards in a 10-minute learning loop.
+- Fuzz is off so the client preview and in-session re-queue match what the server writes.
+- `processReview(cardId, rating, { nonce, reviewedAt, timezone, sessionCount })` is the only write path. It writes `review_log.fsrs_state` (the pre-review state) and checks insert errors.
+- Streaks, daily missions, daily new-card limits and night-owl/early-bird badges use the **user's local day** (`localDateKey`, `startOfLocalDay`), never UTC.
+- Session assembly lives in `lib/srs-server.ts` (`loadStudyData` + `buildSession`): due cards sorted by lowest recall probability, new cards capped by `profiles.new_cards_per_day` (default 15) and interleaved one per three reviews.
+- Free plan: 20 cards **in rotation**, reviews of those cards always allowed.
+- Cards with `lapses >= 4` are trouble cards (`/study/flashcards?mode=trouble`).
+- Session modes: `standard`, `ahead`, `trouble`, `extra` (+10 new beyond the daily cap). Filters: `?modality=`, `?case=`, `?deck=`.
+- Client session advances instantly; reviews sync in an ordered background chain, fall back to IndexedDB, and cards due within 20 minutes re-enter the same session (max 4 attempts).
+- Exam planning (`lib/study-plan.ts`): new material finishes 14 days before `profiles.exam_date`.
+- Tests: `npm test` (node:test via tsx). Add a test for any scheduler change.
 
 ## Stripe subscription tiers
 

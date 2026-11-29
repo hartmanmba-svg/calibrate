@@ -10,6 +10,7 @@ export type OfflineReview = {
   rating: 1 | 2 | 3
   reviewed_at: string
   nonce: string
+  timezone?: string
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null

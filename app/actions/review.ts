@@ -2,44 +2,27 @@
 
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
-import {
-  FSRS,
-  generatorParameters,
-  createEmptyCard,
-  Rating,
-  State,
-  type Card as FsrsCard,
-  type Grade,
-} from 'ts-fsrs'
 import { totalXpForLevel } from '@/lib/xp'
 import { BADGE_DEFINITIONS } from '@/lib/badges'
 import { checkCredentials } from '@/app/actions/credentials'
 import type { BadgeKey } from '@/lib/badges'
 import type { Json } from '@/lib/supabase/types'
+import {
+  applyRating,
+  newSrsState,
+  rowToSrsState,
+  safeTimeZone,
+  localDateKey,
+  localHour,
+  startOfLocalDay,
+  addDaysKey,
+  type CalibrateRating,
+  type SrsState,
+} from '@/lib/srs'
 
 // ----------------------------------------------------------------
 // Constants
 // ----------------------------------------------------------------
-
-const RATING_MAP: Record<1 | 2 | 3, Grade> = {
-  1: Rating.Again,
-  2: Rating.Hard,
-  3: Rating.Good,
-}
-
-const STRING_TO_STATE: Record<string, State> = {
-  new: State.New,
-  learning: State.Learning,
-  review: State.Review,
-  relearning: State.Relearning,
-}
-
-const STATE_TO_STRING: Record<number, string> = {
-  [State.New]: 'new',
-  [State.Learning]: 'learning',
-  [State.Review]: 'review',
-  [State.Relearning]: 'relearning',
-}
 
 const XP_BASE: Record<1 | 2 | 3, number> = { 1: 5, 2: 10, 3: 15 }
 
@@ -55,6 +38,10 @@ function streakMultiplier(streak: number): number {
 // ----------------------------------------------------------------
 
 export type ProcessReviewResult = {
+  /** false when the nonce was already processed (offline replay) */
+  applied: boolean
+  /** Authoritative post-review FSRS state */
+  nextState: SrsState | null
   xpEarned: number
   newLevel: number
   oldLevel: number
@@ -173,7 +160,7 @@ async function checkAndAwardBadges(
 
 async function checkDailyMissions(
   userId: string,
-  context: { todayDate: string; reviewCount: number; streak: number }
+  context: { todayDate: string; reviewsToday: number; streak: number }
 ): Promise<string[]> {
   const admin = createAdminClient()
 
@@ -202,7 +189,7 @@ async function checkDailyMissions(
     if (mission.completed) return mission
 
     let nowComplete = false
-    if (mission.key === 'review_20' && context.reviewCount >= 20) nowComplete = true
+    if (mission.key === 'review_20' && context.reviewsToday >= 20) nowComplete = true
     if (mission.key === 'maintain_streak' && context.streak >= 1) nowComplete = true
     // drill_80 is not auto-completable from processReview (requires a separate drill score)
 
@@ -233,11 +220,55 @@ async function checkDailyMissions(
 // Action
 // ----------------------------------------------------------------
 
+export type ReviewOptions = {
+  /** Client-generated UUID; makes offline replays idempotent. */
+  nonce?: string
+  /** When the user actually tapped the rating (offline replays). */
+  reviewedAt?: string
+  /** IANA zone from the browser, e.g. 'America/New_York'. */
+  timezone?: string
+  /** Reviews answered in this session so far, for the speed_run badge. */
+  sessionCount?: number
+}
+
+const NOOP_RESULT: ProcessReviewResult = {
+  applied: false,
+  nextState: null,
+  xpEarned: 0,
+  newLevel: 1,
+  oldLevel: 1,
+  newStreak: 0,
+  scheduledDays: 0,
+  dueAt: new Date(0).toISOString(),
+  earnedBadges: [],
+  completedMissions: [],
+  credentialsUpdated: false,
+}
+
+/** Accept the client's timestamp for offline replays, within sane bounds. */
+function resolveReviewTime(reviewedAt: string | undefined, serverNow: Date): Date {
+  if (!reviewedAt) return serverNow
+  const t = new Date(reviewedAt)
+  if (Number.isNaN(t.getTime())) return serverNow
+  const weekMs = 7 * 86_400_000
+  if (t.getTime() > serverNow.getTime() + 60_000) return serverNow
+  if (t.getTime() < serverNow.getTime() - weekMs) return serverNow
+  return t
+}
+
+function isMissingColumn(err: { message?: string } | null, column: string): boolean {
+  return !!err?.message && err.message.includes(column)
+}
+
 export async function processReview(
   cardId: string,
-  calibrateRating: 1 | 2 | 3,
-  nonce?: string
+  calibrateRating: CalibrateRating,
+  opts: ReviewOptions | string = {}
 ): Promise<ProcessReviewResult> {
+  // Back-compat: older clients passed the nonce as the third argument.
+  const options: ReviewOptions = typeof opts === 'string' ? { nonce: opts } : opts
+  if (![1, 2, 3].includes(calibrateRating)) throw new Error('Invalid rating')
+
   const supabase = createClient()
   const admin = createAdminClient()
 
@@ -246,34 +277,32 @@ export async function processReview(
   } = await supabase.auth.getUser()
   if (!user) throw new Error('Not authenticated')
 
-  // Idempotency guard: if the client sends a nonce we've already processed,
-  // return early so offline queue retries don't double-award XP.
-  if (nonce) {
+  // Idempotency: a replayed nonce for this user is a no-op.
+  if (options.nonce) {
     const { count: already } = await admin
       .from('review_log')
       .select('id', { count: 'exact', head: true })
+      .eq('user_id', user.id)
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .eq('client_nonce' as any, nonce)
-    if (already && already > 0) {
-      // Return a safe no-op result — client just advances the card.
-      return {
-        xpEarned: 0,
-        newLevel: 1,
-        oldLevel: 1,
-        newStreak: 0,
-        scheduledDays: 0,
-        dueAt: new Date().toISOString(),
-        earnedBadges: [],
-        completedMissions: [],
-        credentialsUpdated: false,
-      }
-    }
+      .eq('client_nonce' as any, options.nonce)
+    if (already && already > 0) return NOOP_RESULT
   }
 
-  const f = new FSRS(generatorParameters())
-  const now = new Date()
+  const now = resolveReviewTime(options.reviewedAt, new Date())
 
-  // Fetch existing FSRS state for this card (null = brand new card)
+  // ── Profile (select * so pre-migration columns don't break) ──
+  const { data: profileRaw, error: profileError } = await admin
+    .from('profiles')
+    .select('*')
+    .eq('id', user.id)
+    .maybeSingle()
+  if (!profileRaw) throw new Error(`Profile not found${profileError ? `: ${profileError.message}` : ''}`)
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const p = profileRaw as any
+  const tz = safeTimeZone(options.timezone ?? (p.timezone as string | null))
+
+  // ── FSRS ─────────────────────────────────────────────────────
   const { data: existing } = await admin
     .from('card_reviews')
     .select('*')
@@ -281,121 +310,96 @@ export async function processReview(
     .eq('card_id', cardId)
     .maybeSingle()
 
-  const fsrsCard: FsrsCard = existing
-    ? {
-        due: new Date(existing.due),
-        stability: existing.stability,
-        difficulty: existing.difficulty,
-        elapsed_days: existing.elapsed_days,
-        scheduled_days: existing.scheduled_days,
-        reps: existing.reps,
-        lapses: existing.lapses,
-        learning_steps: 0,
-        state: STRING_TO_STATE[existing.state] ?? State.New,
-        last_review: existing.last_review
-          ? new Date(existing.last_review)
-          : undefined,
-      }
-    : createEmptyCard(now)
+  const prev: SrsState = existing ? rowToSrsState(existing) : newSrsState(now)
+  const { next, elapsedDays } = applyRating(prev, calibrateRating, now)
 
-  // Run FSRS
-  const scheduling = f.repeat(fsrsCard, now)
-  const { card: next, log } = scheduling[RATING_MAP[calibrateRating]]
-  const nextState = (STATE_TO_STRING[next.state] ?? 'learning') as 'new' | 'learning' | 'review' | 'relearning'
+  const reviewRow = {
+    user_id: user.id,
+    card_id: cardId,
+    due: next.due,
+    stability: next.stability,
+    difficulty: next.difficulty,
+    elapsed_days: next.elapsed_days,
+    scheduled_days: next.scheduled_days,
+    reps: next.reps,
+    lapses: next.lapses,
+    state: next.state,
+    last_review: now.toISOString(),
+    updated_at: new Date().toISOString(),
+  }
 
-  // Upsert card_reviews
-  await admin.from('card_reviews').upsert(
-    {
-      user_id: user.id,
-      card_id: cardId,
-      due: next.due.toISOString(),
-      stability: next.stability,
-      difficulty: next.difficulty,
-      elapsed_days: next.elapsed_days,
-      scheduled_days: next.scheduled_days,
-      reps: next.reps,
-      lapses: next.lapses,
-      state: nextState,
-      last_review: now.toISOString(),
-      updated_at: now.toISOString(),
-    },
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const reviews = admin.from('card_reviews') as any
+  let { error: upsertError } = await reviews.upsert(
+    { ...reviewRow, learning_steps: next.learning_steps },
     { onConflict: 'user_id,card_id' }
   )
+  if (isMissingColumn(upsertError, 'learning_steps')) {
+    // Migration 20261129000000 not applied yet — write what we can.
+    ;({ error: upsertError } = await reviews.upsert(reviewRow, { onConflict: 'user_id,card_id' }))
+  }
+  if (upsertError) throw new Error(`Saving review failed: ${upsertError.message}`)
 
-  // Append to review_log (insert-only table)
+  // Append-only history. fsrs_state is the state the card was in when answered.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  await (admin.from('review_log') as any).insert({
+  const { error: logError } = await (admin.from('review_log') as any).insert({
     user_id: user.id,
     card_id: cardId,
     rating: calibrateRating,
+    fsrs_state: prev.state,
     scheduled_days: next.scheduled_days,
-    elapsed_days: log.elapsed_days,
+    elapsed_days: elapsedDays,
     reviewed_at: now.toISOString(),
-    ...(nonce ? { client_nonce: nonce } : {}),
+    ...(options.nonce ? { client_nonce: options.nonce } : {}),
   })
-
-  // ── Profile: XP + streak + consecutive_got_it ────────────────
-
-  // Use select('*') so missing gamification columns don't cause a parse error.
-  // Fields added by migration 20260426000000 may not exist yet — default to 0/false/null.
-  const { data: profileRaw, error: profileError } = await admin
-    .from('profiles')
-    .select('*')
-    .eq('id', user.id)
-    .maybeSingle()
-
-  if (!profileRaw && profileError) throw new Error(`Profile query failed: ${profileError.message}`)
-  if (!profileRaw) throw new Error('Profile not found')
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const p = profileRaw as any
-  const profile = {
-    xp:               (p.xp               ?? 0)     as number,
-    level:            (p.level             ?? 1)     as number,
-    streak:           (p.streak            ?? 0)     as number,
-    streak_shield:    (p.streak_shield     ?? false)  as boolean,
-    last_review_date: (p.last_review_date  ?? null)  as string | null,
-    consecutive_got_it: (p.consecutive_got_it ?? 0)  as number,
+  if (logError) {
+    // Unique nonce collision = concurrent replay of the same review.
+    if (logError.code === '23505') return { ...NOOP_RESULT, nextState: next }
+    console.error('[processReview] review_log insert failed:', logError.message)
   }
 
-  const today = now.toISOString().slice(0, 10)
-  const yesterday = new Date(now)
-  yesterday.setDate(yesterday.getDate() - 1)
-  const yesterdayStr = yesterday.toISOString().slice(0, 10)
+  // ── Streak (user's local calendar day) ───────────────────────
+  const profile = {
+    xp: (p.xp ?? 0) as number,
+    level: (p.level ?? 1) as number,
+    streak: (p.streak ?? 0) as number,
+    streak_shield: (p.streak_shield ?? false) as boolean,
+    last_review_date: (p.last_review_date ?? null) as string | null,
+    consecutive_got_it: (p.consecutive_got_it ?? 0) as number,
+  }
+
+  const today = localDateKey(now, tz)
+  const yesterday = addDaysKey(today, -1)
 
   let newStreak = profile.streak
   let newShield = profile.streak_shield
+  let lastReviewDate = profile.last_review_date
 
-  if (profile.last_review_date !== today) {
-    if (!profile.last_review_date || profile.last_review_date === yesterdayStr) {
-      // First review ever, or reviewed yesterday — extend streak
+  if (!profile.last_review_date || profile.last_review_date < today) {
+    if (!profile.last_review_date || profile.last_review_date === yesterday) {
       newStreak = profile.streak + 1
+    } else if (profile.streak_shield && profile.last_review_date === addDaysKey(today, -2)) {
+      // Shield covers exactly one missed day.
+      newStreak = profile.streak + 1
+      newShield = false
     } else {
-      // Missed at least one day
-      if (profile.streak_shield) {
-        // Shield absorbs the missed day
-        newStreak = profile.streak
-        newShield = false
-      } else {
-        // No shield — reset
-        newStreak = 1
-      }
+      newStreak = 1
     }
+    lastReviewDate = today
+  }
+  // Earn a shield at 30 days if not holding one.
+  if (newStreak >= 30 && newStreak % 30 === 0 && !newShield && profile.streak < newStreak) {
+    newShield = true
   }
 
   const multiplier = streakMultiplier(newStreak)
   const xpEarned = Math.round(XP_BASE[calibrateRating] * multiplier)
   const newXp = profile.xp + xpEarned
 
-  // Recompute level from total XP
   let newLevel = profile.level
-  while (newXp >= totalXpForLevel(newLevel + 1)) {
-    newLevel++
-  }
+  while (newXp >= totalXpForLevel(newLevel + 1)) newLevel++
 
-  // Track consecutive Got it
-  const prevConsecutive = profile.consecutive_got_it ?? 0
-  const newConsecutive = calibrateRating === 3 ? prevConsecutive + 1 : 0
+  const newConsecutive = calibrateRating === 3 ? profile.consecutive_got_it + 1 : 0
 
   await admin
     .from('profiles')
@@ -404,64 +408,82 @@ export async function processReview(
       level: newLevel,
       streak: newStreak,
       streak_shield: newShield,
-      last_review_date: today,
+      last_review_date: lastReviewDate,
       consecutive_got_it: newConsecutive,
-      updated_at: now.toISOString(),
+      updated_at: new Date().toISOString(),
     })
     .eq('id', user.id)
 
-  // ── Fetch total review count ──────────────────────────────────
-  const { count: totalReviews } = await admin
-    .from('review_log')
-    .select('id', { count: 'exact', head: true })
-    .eq('user_id', user.id)
+  // ── Counts for badges + missions ─────────────────────────────
+  const dayStart = startOfLocalDay(now, tz).toISOString()
+  const [{ count: totalReviews }, { count: reviewsToday }, { data: scoreRows }] =
+    await Promise.all([
+      admin
+        .from('review_log')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id),
+      admin
+        .from('review_log')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .gte('reviewed_at', dayStart),
+      admin
+        .from('readiness_scores')
+        .select('score_type, score')
+        .eq('user_id', user.id)
+        .eq('score_type', 'or_readiness'),
+    ])
 
-  // ── Fetch cached readiness scores for badge context ──────────
-  const { data: scoreRows } = await admin
-    .from('readiness_scores')
-    .select('score_type, score')
-    .eq('user_id', user.id)
-    .in('score_type', ['or_readiness'])
+  const orReadiness = scoreRows?.[0]?.score ?? null
 
-  const orReadiness =
-    scoreRows?.find((s) => s.score_type === 'or_readiness')?.score ?? null
-
-  // ── Award badges ──────────────────────────────────────────────
   const earnedBadges = await checkAndAwardBadges(user.id, {
     totalReviews: totalReviews ?? 0,
     currentStreak: newStreak,
     consecutiveGotIt: newConsecutive,
-    sessionCardCount: 1, // single-review context; session tracking is client-side
-    reviewHour: now.getHours(),
-    spinalScore: null, // expensive to compute on every review; null is safe
+    sessionCardCount: options.sessionCount ?? 1,
+    reviewHour: localHour(now, tz),
+    spinalScore: null,
     orReadiness,
     rating: calibrateRating,
   })
 
-  // ── Daily missions ────────────────────────────────────────────
   const completedMissions = await checkDailyMissions(user.id, {
     todayDate: today,
-    reviewCount: totalReviews ?? 0,
+    reviewsToday: reviewsToday ?? 0,
     streak: newStreak,
   })
 
-  // ── Credentials ───────────────────────────────────────────────
   let credentialsUpdated = false
   try {
     credentialsUpdated = await checkCredentials(user.id)
   } catch {
-    // Non-fatal — credential check failure should not break review flow
+    // Non-fatal
   }
 
   return {
+    applied: true,
+    nextState: next,
     xpEarned,
     newLevel,
     oldLevel: profile.level,
     newStreak,
     scheduledDays: next.scheduled_days,
-    dueAt: next.due.toISOString(),
+    dueAt: next.due,
     earnedBadges,
     completedMissions,
     credentialsUpdated,
   }
+}
+
+/** Save the browser's time zone so cron jobs and pages agree with the client. */
+export async function saveTimezone(timezone: string): Promise<void> {
+  const supabase = createClient()
+  const {
+    data: { user },
+  } = await supabase.auth.getUser()
+  if (!user) return
+  const tz = safeTimeZone(timezone)
+  const admin = createAdminClient()
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await (admin.from('profiles') as any).update({ timezone: tz }).eq('id', user.id)
 }

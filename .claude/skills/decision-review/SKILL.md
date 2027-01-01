@@ -1,14 +1,14 @@
 ---
 name: decision-review
-description: Catch Joe up on decisions awaiting review and take his verdicts in one reply.
+description: Brief Joe on decisions awaiting review. He gives verdicts himself with scripts/review.mjs.
 disable-model-invocation: true
 ---
 
-1. `gh issue list -R hartmanmba-svg/decisions --label decision --state open --limit 200 --json number,title,body,labels,url`
-2. Lead with blocking ones, then by blast radius. Fold supersession chains into the newest.
-3. For each: what the area did before, what changed, what was rejected, the door, your own doubt if you have one, and what to check. Link from the words, not the number. Show a diff or small diagram where it beats prose.
-4. Ask for one reply naming anything to revert, question or supersede. Anything unnamed counts as read, **not** as approved for one-way doors: ask Joe to name those he approves.
-5. Joe posts approvals himself. Print the commands for him to run in his own terminal, one per decision:
-   `gh issue comment <n> -R hartmanmba-svg/decisions --body "Reviewed: approve"`
-   After he approves, close the issue.
-   Then record any supersede with /decide and open a thread for each question.
+You brief. Joe judges. Never post a verdict or run `scripts/review.mjs`.
+
+1. `gh issue list -R hartmanmba-svg/decisions --label decision --label repo/calibrate --state open --limit 200 --json number,title,body,labels,url,createdAt`
+2. Check each against the code. Report **drift**: the code does something other than the record says.
+3. Read `git log` since the oldest open decision. Report choices visible outside a module with **no record**, and file them with /decide.
+4. Brief one-way doors first. For each: what the area did before, what changed, what lost, your doubt if you have one, and one concrete thing to check. Fold supersession chains into the newest. Use a diff or small diagram where it beats prose. Skip the record fields; Joe sees them in the reviewer.
+5. End with: `node scripts/review.mjs`, in your own terminal.
+6. Afterwards, on request: for each `Reviewed: revert`, plan the revert and record it with /decide; answer each comment in its issue.

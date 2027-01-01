@@ -20,7 +20,7 @@ Review **blocks** the merge, whatever door the author declared, when the PR touc
 - spaced-repetition scheduling (`app/actions/review.ts`)
 - public profiles (`app/p/`, `app/api/p/`)
 - dependencies (`package.json`)
-- the gate itself (`.claude/`)
+- the gate itself (`.claude/`, `scripts/review.mjs`)
 
 Also blocking by judgment: any change to clinical content that an exam candidate would learn as
 fact, and any change to price or what the free tier includes.

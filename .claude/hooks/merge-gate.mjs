@@ -9,7 +9,8 @@ const REPO_LABEL = 'repo/calibrate'
 const REVIEWERS = ['hartmanmba-svg']
 const BLOCKING = [/^supabase\//, /^middleware\.ts$/, /^app\/auth\//, /^app\/\(auth\)\//, /^lib\/supabase\//,
   /^app\/api\/stripe\//, /^lib\/(stripe|subscription)\.ts$/, /^app\/actions\/review\.ts$/,
-  /^app\/p\//, /^app\/api\/p\//, /^package\.json$/, /^\.claude\//]
+  /^app\/p\//, /^app\/api\/p\//, /^package\.json$/, /^\.claude\//,
+  /^scripts\/review\.mjs$/]
 
 const deny = (why) => { console.error(`merge-gate: ${why}`); process.exit(2) }
 const run = (bin, args) => execFileSync(bin, args, { encoding: 'utf8' }).trim()
@@ -25,6 +26,10 @@ try {
     if (/--(all|mirror)\b/.test(rest) || targets.some((t) => /^(refs\/heads\/)?\+?(main|master)$/.test(t === 'HEAD' ? current() : t)))
       deny('no direct pushes to main. Push a branch and open a PR.')
   }
+
+  if (/\bgh\s+(issue|pr|api)\b[\s\S]*\bReviewed:\s*(approve|revert)\b/i.test(command) && /\bcomment|\s(-f|-F|--field|--raw-field)\s/.test(command))
+    deny('verdicts are Joe\'s. He runs scripts/review.mjs.')
+  if (/(^|[;&|]\s*)(node\s+|\.\/)\S*scripts\/review\.mjs/.test(command)) deny('the reviewer is Joe\'s to run.')
 
   if (/\bgh\s+api\b[^;&|\n]*\/merge\b/.test(command)) deny('merge with `gh pr merge`, not the API.')
   const merges = [...command.matchAll(/\bgh\s+pr\s+merge\b([^;&|\n]*)/g)]

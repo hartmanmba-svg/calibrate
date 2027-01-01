@@ -311,3 +311,10 @@ Key routing rules:
 - Review what gstack has learned → invoke /learn
 - Tune question sensitivity → invoke /plan-tune
 - Code quality dashboard → invoke /health
+
+## Decisions (overrides the skill routing above)
+
+The unit of review is the decision. Store: issues in the private repo `hartmanmba-svg/decisions`.
+When Joe settles a choice, or you make one for him, run `/decide`. Before any merge, including
+via `/ship` or `/land-and-deploy`, run `/merge-gate`. Never push to `main`; open a PR.
+Never post a `Reviewed:` comment: that is Joe's. Rules: `docs/agents/decisions.md`.
